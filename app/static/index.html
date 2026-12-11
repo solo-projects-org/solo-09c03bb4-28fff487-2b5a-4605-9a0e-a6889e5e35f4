@@ -76,7 +76,9 @@
 <section class="card">
   <h2>5. 极端样例与不变量自测</h2>
   <p class="hint">
-    每个用例都会把库重置到独立配置后运行；误差阈值：乱序 / 拆合 / 改补齐 ≤ 1e-9，撤片 ≤ 1e-12。
+    每个用例都会把库重置到独立配置后运行；误差阈值：乱序 / 拆合 / 改补齐 ≤ 1e-9，
+    撤片 ≤ 1e-12，x 乘 c&gt;0、R 除 c 的尺度不变 ≤ 1e-12。
+    大尺度输出超出双精度时写入返回 400 且保持原态；自测结束后顶栏自动同步。
   </p>
   <div class="btn-row wrap">
     <button data-test="canonical">题面样例</button>
@@ -87,6 +89,7 @@
     <button data-test="tie">同分取小号</button>
     <button data-test="errors">报错保原态</button>
     <button data-test="alpha">调 α 重放行</button>
+    <button data-test="extreme">极端多维/大尺度</button>
     <button data-test="all" class="primary">全部自测</button>
   </div>
   <div id="test-view" class="result"></div>

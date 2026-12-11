@@ -158,6 +158,52 @@ check("超额行追补", o1["rows"][2]["status"] == "dropped" and o2["rows"][2][
 expect = 1 + 1 / (1 + math.exp(-1))
 check("输出 x+p·xW", abs(o2["rows"][0]["output"][0] - expect) <= 1e-12)
 
+# 9. 题面极端多维 / 大尺度 / 溢出 400 保原态
+print("[9] 多维非对称 W、大尺度稳定路由与溢出拒绝")
+R9 = [[1e17, 1e17], [1, 3]]
+W9 = [[[0, 2], [0, 0]], [[0, 4], [1, 0]]]
+reset_cfg(R9, W9, 1)
+r = call("POST", "/api/shards",
+         {"shard_id": 1, "rows": [[1, 1], [1, -1]], "masks": [1, 1]})
+check("片1 写入成功", r.get("ok"), str(r)[:300])
+sh1 = r.get("shard", {})
+rows1 = sh1.get("rows", [])
+check("首行 [1,1] 按实值选 e1", bool(rows1) and rows1[0].get("expert") == 1,
+      str(rows1[:1]))
+check("次行 [1,-1] 选 e0", len(rows1) > 1 and rows1[1].get("expert") == 0,
+      str(rows1[1:2]))
+check("片1 两行均放行（弃 0）",
+      all(x.get("status") == "admitted" for x in rows1) and sh1.get("shard_drops") == 0,
+      str([(x.get("status"), x.get("expert")) for x in rows1]))
+y0 = rows1[0].get("output", [])
+check("首行输出 [1.880797, 4.523188] (≤1e-5)",
+      len(y0) == 2 and abs(y0[0] - 1.880797) <= 1e-5
+      and abs(y0[1] - 4.523188) <= 1e-5, str(y0))
+s9 = call("GET", "/api/stats").get("stats", {})
+check("片1 损失=1 且总丢弃=0",
+      abs(s9.get("loss", 0) - 1.0) <= 1e-12 and s9.get("total_drops") == 0,
+      f"loss={s9.get('loss')} drops={s9.get('total_drops')}")
+
+r2 = call("POST", "/api/shards",
+          {"shard_id": 2, "rows": [[1e300, 1]], "masks": [1]})
+check("片2 [1e300,1] 写入成功", r2.get("ok"), str(r2)[:300])
+y2 = r2.get("shard", {}).get("rows", [{}])[0].get("output", [])
+check("片2 输出 [1e300, 3.523188e300] (相对≤1e-6)",
+      len(y2) == 2 and y2[0] == 1e300
+      and abs(y2[1] - 3.523188e300) / 3.523188e300 <= 1e-6, str(y2))
+
+snap9 = call("GET", "/api/state")["state"]
+r3 = call("POST", "/api/shards",
+          {"shard_id": 3, "rows": [[1e308, 1]], "masks": [1]})
+check("片3 [1e308,1] 溢出返回 400 且原因明确",
+      (not r3.get("ok")) and "双精度" in r3.get("error", ""), str(r3))
+check("片3 失败后 state 完全保原态", call("GET", "/api/state")["state"] == snap9)
+call("DELETE", "/api/shards/2")
+s_after = call("GET", "/api/stats")
+check("撤片后损失有限（无 NaN 残留）",
+      s_after.get("ok") and math.isfinite(s_after["stats"]["loss"]),
+      str(s_after)[:200])
+
 print(f"\n通过 {PASS} 项，失败 {len(FAILS)} 项")
 if FAILS:
     raise SystemExit(1)

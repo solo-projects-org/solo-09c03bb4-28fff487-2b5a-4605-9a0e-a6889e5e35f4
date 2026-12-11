@@ -3,27 +3,45 @@
 规则（与对齐页规格一致）：
 
 1. 只统计掩码为 1 的有效行 x。
-2. 选专家 e = argmax(softmax(xR))，同分时取编号最小者。
+2. 选专家 e = argmax(xR)，同分时取编号最小者。
+   路由按 xR 的**实值**比较：先在高精度 Decimal 下计算各专家相对 0 号专家的
+   对数差 Σ_d (x_d R[d][e] - x_d R[d][0])，使 1e17 量级上相差 2 的微差、
+   以及大分量相消都不会被双精度舍入吞掉；softmax 再在双精度下按中心化
+   对数差计算，保证概率与既有浮点参考一致且不会出现 Inf/NaN。
 3. 均衡损失
        L = E * sum_e (入选率_e) * (均概率_e)
    其中入选率_e = 入选数_e / N，均概率_e = 有效行在专家 e 上的平均 softmax 概率。
 4. 单专家限额 q = ceil(alpha * N / E)。
 5. 放行次序：先按片号升序、片内按有效序升序；每个专家前 q 个有效行入选，
-   入选行输出 x + p_e(x) * (x W_e)，超额行回退 x（计为丢弃）。
+   入选行输出 y = x + p_e(x) * (x W_e)，其中 (x W_e)_j = Σ_i x_i W_e[i][j]
+   （标准行向量乘矩阵，W_e 非对称时行列方向不得颠倒）；超额行回退 x（计为丢弃）。
 6. 补齐脏值（掩码 0 的行）不参与任何统计，查询时原样返回。
+7. 写入前对每个有效行试算其路由专家的输出表达式；若 x + p_e(xW_e) 超出
+   双精度有限范围（Inf/NaN），整片面拒绝并抛 MoEError（HTTP 400），
+   引擎状态完全不变。
 
-所有增删改在校验通过后才提交，出错保证引擎状态不变。
+所有增删改在校验 / 试算通过后才提交，出错保证引擎状态不变。
+
+复杂度：每专家一棵随机 treap（键 (片号, 片内有效序)）维护计数与排名，
+片号本身另用一棵 treap 维护有序集合；单片增 / 撤 / 查为
+O(片内行数 · (D·E + D²) + 片内行数 · log M)，调 α 为 O(E)，
+均不随总片数线性增长；仅 state() 列举片号时为 O(S)。
 """
 
 from __future__ import annotations
 
-import bisect
 import math
 import random
+from decimal import Decimal, getcontext
+
+# 路由用高精度上下文：远高于双精度，足以保住巨量 logits 相消后的微差。
+getcontext().prec = 80
 
 # 允许的误差阈值
 EPS_SOFT = 1e-9   # 乱序 / 改补齐 / 保序拆合
 EPS_WITHDRAW = 1e-12  # 撤片
+EPS_SCALE = 1e-12     # x 乘 c>0、R 除 c 的尺度不变性
+EPS_EXTREME_REL = 1e-6  # 大尺度输出的相对容差
 
 
 class MoEError(ValueError):
@@ -31,15 +49,17 @@ class MoEError(ValueError):
 
 
 # --------------------------------------------------------------------------- #
-# 随机 treap：以专家内全局有效序键存储每片对该专家的贡献计数。
+# 随机 treap：以键维护计数。用于
+#   * 每专家内全局有效序键 (shard_id, within) 的贡献计数 / 前缀排名；
+#   * 有序片号集合（键为 shard_id，delta 恒为 1）。
 # 插入 / 删除 / 前缀计数均为 O(log M)，不依赖总片数做线性扫描。
 # --------------------------------------------------------------------------- #
 class _TreapNode:
     __slots__ = ("key", "delta", "priority", "left", "right", "subtree")
 
     def __init__(self, key, delta, priority):
-        self.key = key          # (shard_id, within) —— 专家内全局有效序
-        self.delta = delta      # 该 (片, 片内有效序) 选择本专家的行数（一般为 1）
+        self.key = key          # 专家树：(shard_id, within)；片号树：shard_id
+        self.delta = delta      # 该键的贡献（一般为 1）
         self.priority = priority
         self.left = None
         self.right = None
@@ -128,6 +148,21 @@ def _treap_prefix_lt(root, key):
     return total
 
 
+def _treap_sorted_keys(root):
+    """中序遍历，返回按键升序的键列表（仅 state() 等列举路径使用，O(S)）。"""
+    out = []
+    stack = []
+    cur = root
+    while cur is not None or stack:
+        while cur is not None:
+            stack.append(cur)
+            cur = cur.left
+        cur = stack.pop()
+        out.append(cur.key)
+        cur = cur.right
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # Kahan 补偿求和：撤片后重算的误差远小于 1e-12，且不随总片数线性累积。
 # --------------------------------------------------------------------------- #
@@ -159,11 +194,12 @@ class MoEEngine:
         self._rng = random.Random(20261210)
         self.D = 0
         self.E = 0
-        self.R = []          # D x E，无偏置
+        self.R = []          # D x E，无偏置（float）
+        self._R_dec = []     # D x E 的 Decimal 精确值缓存，供稳定路由
         self.W = []          # E 个 D x D
         self.alpha = 0.0
         self.shards = {}     # shard_id -> record
-        self._shard_order = []  # 始终有序的片号列表（bisect 维护，state() 无需排序）
+        self._shard_tree = None  # 片号有序 treap（键 = shard_id）
         self.treaps = []     # 每专家一棵 treap
         self.prob_sum = []   # 每专家概率补偿和
         self.chosen = [0] * 0  # 每专家被选择的有效行数
@@ -221,9 +257,11 @@ class MoEEngine:
 
         # 全部校验通过后才提交
         self.R = [[float(v) for v in row] for row in R]
+        self._R_dec = [[Decimal(v) for v in row] for row in self.R]
         self.W = [[[float(v) for v in row] for row in We] for We in W]
         self.alpha = float(alpha)
         self.D, self.E = D, E
+        self._shard_tree = None
         self.treaps = [None] * E
         self.prob_sum = [_CompSum() for _ in range(E)]
         self.chosen = [0] * E
@@ -241,48 +279,81 @@ class MoEEngine:
         return self.state(include_shards=False)
 
     # ------------------------------------------------------------------ #
-    # 单行计算
+    # 单行计算：稳定路由 + 标准方向的 x W_e
     # ------------------------------------------------------------------ #
     @staticmethod
-    def _softmax_strict(logits):
-        """最大减常数 softmax；同分天然落到最小下标（严格大于才更新）。
+    def _softmax_centered(diffs):
+        """对已中心化的对数差（最大值为 0，其余 <= 0）做 softmax。
 
-        先求指数之和再整体归一，保证每行概率向量在浮点上严格和为 1，
-        避免逐元素先除后加在长序列累积下产生漂移。
+        输入由高精度相对对数差减去最大值后转 float 得到，因此不会出现
+        大 logits 直接相减的 Inf-Inf=NaN；最大减常数与整体归一保持
+        概率向量稳定。严格大于才更新最大值，配合外部严格 argmax 保证同分取小号。
         """
-        m = max(logits)
-        exps = [math.exp(z - m) for z in logits]
+        m = max(diffs)
+        exps = [math.exp(z - m) for z in diffs]
         total = sum(exps)
         inv = 1.0 / total
         return [z * inv for z in exps]
 
     def _evaluate(self, x):
-        """返回 (专家 e, 概率向量 probs, 各专家 logits)。"""
+        """返回 (专家 e, 概率向量 probs)。
+
+        路由按 xR 实值：以 0 号专家为基准，在 Decimal 下逐维计算
+        ``x_d R[d][e] - x_d R[d][0]`` 并求和（相同的巨量分量精确相消，
+        不会因双精度 ULP 丢失微差）；argmax 用 Decimal 严格比较，
+        同分时 e 保持最小下标。softmax 用中心化后的双精度对数差计算。
+        """
         D, E = self.D, self.E
-        logits = [0.0] * E
-        for e in range(E):
-            s = 0.0
+        dx = [Decimal(v) for v in x]
+        rdec = self._R_dec
+
+        rel = [Decimal(0)] * E  # rel[e] = (xR)_e - (xR)_0
+        for e in range(1, E):
+            acc = Decimal(0)
             for d in range(D):
-                s += x[d] * self.R[d][e]   # (xR)_e = sum_d x_d R[d][e]
-            logits[e] = s
-        probs = self._softmax_strict(logits)
+                # 先算同维两个乘积之差：相等的巨量公共分量在此精确抵消
+                acc += dx[d] * rdec[d][e] - dx[d] * rdec[d][0]
+            rel[e] = acc
+
+        m_dec = rel[0]
         e = 0
         for k in range(1, E):
-            if probs[k] > probs[e]:
+            if rel[k] > m_dec:
+                m_dec = rel[k]
                 e = k
-        return e, probs, logits
+
+        # 中心化在高精度侧完成，再转双精度供常规 softmax。
+        # 差值恒 <= 0（m_dec 是最大相对对数），超出双精度范围时记为 -inf，
+        # 由 _softmax_centered 的 exp(-inf)=0 安全处理，绝不产生 Inf-Inf=NaN。
+        centered = []
+        for r in rel:
+            d = r - m_dec
+            try:
+                centered.append(float(d))
+            except OverflowError:
+                centered.append(-math.inf if d < 0 else math.inf)
+        probs = self._softmax_centered(centered)
+        return e, probs
 
     def _expert_output(self, x, e, p):
+        """标准行向量乘积：(x W_e)_j = Σ_i x_i W_e[i][j]。
+
+        注意输出分量 j 取 W_e 的第 j 列，而非第 j 行——多维非对称 W_e
+        下行列方向颠倒会得到错误的放行值。
+        """
         D = self.D
         We = self.W[e]
         xW = [0.0] * D
-        for i in range(D):
-            row = We[i]
+        for j in range(D):
             s = 0.0
-            for j in range(D):
-                s += x[j] * row[j]  # (x W_e)_i = sum_j x_j W_e[i][j]
-            xW[i] = s
-        return [x[d] + p * xW[d] for d in range(D)]
+            for i in range(D):
+                s += x[i] * We[i][j]
+            xW[j] = s
+        return [x[j] + p * xW[j] for j in range(D)]
+
+    @staticmethod
+    def _finite_vector(y):
+        return all(isinstance(v, float) and math.isfinite(v) for v in y)
 
     # ------------------------------------------------------------------ #
     # 片的校验（出错不改动任何状态）
@@ -314,43 +385,55 @@ class MoEEngine:
     # ------------------------------------------------------------------ #
     def add_shard(self, shard_id, rows, masks):
         self._require_config()
+        # 1) 全部输入校验（针对原始值，拒绝 NaN/Inf/类型错误）
+        self._validate_shard(shard_id, rows, masks)
         norm_rows = [[float(v) for v in row] for row in rows]
-        self._validate_shard(shard_id, norm_rows, masks)
 
-        entries = []      # (within, row_index, x, e, probs)
+        # 2) 纯试算：路由、概率、每行的放行表达式候选值与有限性。
+        #    此阶段不触碰任何引擎状态；任一环节失败都不会留下半提交痕迹。
+        entries = []
         within = 0
         for idx, (x, m) in enumerate(zip(norm_rows, masks)):
             if m != 1:
                 continue
-            e, probs, _ = self._evaluate(x)
-            entries.append((within, idx, x, e, probs))
+            e, probs = self._evaluate(x)
+            y_candidate = self._expert_output(x, e, probs[e])
+            if not self._finite_vector(y_candidate):
+                bad = next((d for d, v in enumerate(y_candidate)
+                            if not math.isfinite(v)), 0)
+                raise MoEError(
+                    f"片 {shard_id} 第 {idx} 个有效行（片内有效序 {within}）"
+                    f"的放行输出 x + p_{e}(xW_{e}) 超出双精度有限范围"
+                    f"（第 {bad} 分量为 {y_candidate[bad]}）；"
+                    "已拒绝写入，引擎保持原态"
+                )
+            entries.append({
+                "within": within,
+                "idx": idx,
+                "x": x,
+                "e": e,
+                "probs": probs,
+                "y": y_candidate,
+            })
             within += 1
         n_valid = within
-
-        # 先在临时 treap 上试算每个新行在本专家全局序中的 0 基排名。
-        # 限额取决于提交后的全局 N，因此入选判定必须在全部行入树后统一进行。
-        tmp_roots = list(self.treaps)
-        ranks = {}
-        for within_idx, _idx, _x, e, _probs in entries:
-            key = (shard_id, within_idx)
-            ranks[key] = _treap_prefix_lt(tmp_roots[e], key)
-            tmp_roots[e] = _treap_insert(
-                tmp_roots[e], key, 1, self._rng
-            )
-
         new_n = self.N + n_valid
 
-        # 提交
-        self.treaps = tmp_roots
-        for within_idx, idx, x, e, probs in entries:
-            self.chosen[e] += 1
-            # 均概率口径：每个有效行向“所有专家”各贡献其 softmax 概率分量
+        # 3) 全部试算通过后才提交：先入专家 treap 与统计，再入片号集合 / 记录
+        for ent in entries:
+            key = (shard_id, ent["within"])
+            self.treaps[ent["e"]] = _treap_insert(
+                self.treaps[ent["e"]], key, 1, self._rng
+            )
+            self.chosen[ent["e"]] += 1
             for k in range(self.E):
-                self.prob_sum[k].add(probs[k])
+                self.prob_sum[k].add(ent["probs"][k])
         self.N = new_n
-        # 限额随 N 变化：按当前 treap 的全局序重算各专家入选数（O(E)，与片数无关）
+        # 限额随 N 变化：按当前 treap 的全局序与各专家选择数重算（O(E)）
         self.admitted = self._recompute_admitted()
-        bisect.insort(self._shard_order, shard_id)
+        self._shard_tree = _treap_insert(
+            self._shard_tree, shard_id, 1, self._rng
+        )
         self.shards[shard_id] = {
             "rows": norm_rows,
             "masks": list(masks),
@@ -366,16 +449,16 @@ class MoEEngine:
         if rec is None:
             raise MoEError(f"片号 {shard_id} 不存在，无法撤回")
 
-        for within_idx, idx, x, e, probs in rec["entries"]:
-            self.treaps[e] = _treap_delete(self.treaps[e], (shard_id, within_idx))
-            self.chosen[e] -= 1
+        for ent in rec["entries"]:
+            self.treaps[ent["e"]] = _treap_delete(
+                self.treaps[ent["e"]], (shard_id, ent["within"])
+            )
+            self.chosen[ent["e"]] -= 1
             for k in range(self.E):
-                self.prob_sum[k].sub(probs[k])
+                self.prob_sum[k].sub(ent["probs"][k])
         self.N -= len(rec["entries"])
         del self.shards[shard_id]
-        pos = bisect.bisect_left(self._shard_order, shard_id)
-        if pos < len(self._shard_order) and self._shard_order[pos] == shard_id:
-            self._shard_order.pop(pos)
+        self._shard_tree = _treap_delete(self._shard_tree, shard_id)
         # 重算入选：限额只依赖 N，逐专家按当前 treap 前 q 名计数
         self.admitted = self._recompute_admitted()
         if self.N == 0:
@@ -446,10 +529,16 @@ class MoEEngine:
         quota = self._quota(self.N)
         rows_out = []
         n_dropped_in_shard = 0
-        for within_idx, idx, x, e, probs in rec["entries"]:
+        for ent in rec["entries"]:
+            within_idx = ent["within"]
+            idx = ent["idx"]
+            x = ent["x"]
+            e = ent["e"]
+            probs = ent["probs"]
             rank = _treap_prefix_lt(self.treaps[e], (shard_id, within_idx))
             if rank < quota[e]:
-                y = self._expert_output(x, e, probs[e])
+                # 写入时已试算并校验有限；与现算公式一致，直接复用该候选值
+                y = list(ent["y"])
                 status = "admitted"
             else:
                 y = list(x)
@@ -490,7 +579,7 @@ class MoEEngine:
     # ------------------------------------------------------------------ #
     def reset(self):
         self.shards.clear()
-        self._shard_order = []
+        self._shard_tree = None
         if self.D:
             self.treaps = [None] * self.E
             self.prob_sum = [_CompSum() for _ in range(self.E)]
@@ -500,12 +589,12 @@ class MoEEngine:
         return self.state()
 
     def state(self, include_shards=True):
-        """include_shards=False 时跳过 O(S) 的片号拷贝，供热路径使用。"""
+        """include_shards=False 时跳过 O(S) 的片号中序列举，供热路径使用。"""
         return {
             "D": self.D,
             "E": self.E,
             "alpha": self.alpha if self.R else None,
             "configured": bool(self.R),
-            "shard_ids": list(self._shard_order) if include_shards else None,
+            "shard_ids": _treap_sorted_keys(self._shard_tree) if include_shards else None,
             "N": self.N,
         }

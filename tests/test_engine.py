@@ -7,7 +7,13 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.engine import EPS_SOFT, EPS_WITHDRAW, MoEEngine, MoEError  # noqa: E402
+from app.engine import (  # noqa: E402
+    EPS_SCALE,
+    EPS_SOFT,
+    EPS_WITHDRAW,
+    MoEEngine,
+    MoEError,
+)
 
 CANON_R = [[500, 499]]
 CANON_W = [[[2]], [[-3]]]
@@ -381,6 +387,148 @@ class TestQuotaAndReadmission(unittest.TestCase):
             MoEEngine([[1, 0]], [[[1, 0]], [[0, 1]]], 1.0)  # W 维度与 D 不符
         with self.assertRaises(MoEError):
             MoEEngine([[1, "x"]], [[[1]], [[1]]], 1.0)      # 非数值
+
+
+class TestPromptExtremeStable(unittest.TestCase):
+    """题面给出的多维非对称 W / 大尺度样例与尺度不变性。"""
+
+    R = [[1e17, 1e17], [1, 3]]
+    W = [[[0, 2], [0, 0]], [[0, 4], [1, 0]]]
+
+    def _shard1(self):
+        eng = MoEEngine(self.R, self.W, 1.0)
+        out = eng.add_shard(1, [[1, 1], [1, -1]], [1, 1])
+        return eng, out
+
+    def test_shard1_routing_orientation_loss(self):
+        eng, out = self._shard1()
+        rows = out["rows"]
+        # 巨量公共项 1e17 上的 +2/-2 微差必须按实值恢复：
+        # [1,1] 的 xR=[1e17+1,1e17+3] -> e1；[1,-1] -> e0
+        self.assertEqual([r["expert"] for r in rows], [1, 0])
+        self.assertEqual([r["status"] for r in rows], ["admitted", "admitted"])
+        stats = eng.stats()
+        self.assertAlmostEqual(stats["loss"], 1.0, delta=1e-12)
+        self.assertEqual(stats["total_drops"], 0)
+        self.assertEqual(stats["per_expert"][0]["chosen"], 1)
+        self.assertEqual(stats["per_expert"][1]["chosen"], 1)
+
+        p2 = 1.0 / (1.0 + math.exp(-2.0))  # sigmoid(2)
+        y0 = rows[0]["output"]
+        # 标准方向 (x W_1) = [1, 4]，故 y = [1+p, 1+4p] = [1.880797, 4.523188]
+        self.assertAlmostEqual(y0[0], 1.880797, delta=1e-5)
+        self.assertAlmostEqual(y0[1], 4.523188, delta=1e-5)
+        self.assertAlmostEqual(y0[0], 1.0 + p2, delta=1e-12)
+        self.assertAlmostEqual(y0[1], 1.0 + 4.0 * p2, delta=1e-12)
+
+        # 第二行 [1,-1] 路由 e0；(x W_0) = [0, 2]
+        y1 = rows[1]["output"]
+        self.assertAlmostEqual(y1[0], 1.0, delta=1e-12)
+        self.assertAlmostEqual(y1[1], -1.0 + 2.0 * p2, delta=1e-12)
+
+    def test_shard2_large_scale_output(self):
+        eng, _ = self._shard1()
+        out2 = eng.add_shard(2, [[1e300, 1]], [1])
+        row = out2["rows"][0]
+        self.assertEqual(row["expert"], 1)
+        self.assertEqual(row["status"], "admitted")
+        self.assertAlmostEqual(row["expert_prob"],
+                               1.0 / (1.0 + math.exp(-2.0)), delta=1e-12)
+        y = row["output"]
+        self.assertEqual(y[0], 1e300)
+        self.assertLess(abs(y[1] - 3.523188e300) / 3.523188e300, 1e-6)
+        self.assertTrue(all(math.isfinite(v) for v in y))
+
+    def test_shard3_overflow_rejected_and_state_kept(self):
+        eng, _ = self._shard1()
+        eng.add_shard(2, [[1e300, 1]], [1])
+        snap = {
+            "shards": sorted(eng.shards),
+            "N": eng.N,
+            "chosen": list(eng.chosen),
+            "admitted": list(eng.admitted),
+            "loss": eng.stats()["loss"],
+            "prob": [cs.value() for cs in eng.prob_sum],
+        }
+        with self.assertRaises(MoEError) as ctx:
+            eng.add_shard(3, [[1e308, 1]], [1])
+        self.assertIn("双精度", str(ctx.exception))
+        # 400 语义对应 MoEError；提交前试算失败 -> 原态
+        self.assertEqual(sorted(eng.shards), [1, 2])
+        self.assertEqual(eng.N, 3)
+        self.assertEqual(eng.chosen, snap["chosen"])
+        self.assertEqual(eng.admitted, snap["admitted"])
+        self.assertAlmostEqual(eng.stats()["loss"], snap["loss"], delta=1e-12)
+        for cs, v in zip(eng.prob_sum, snap["prob"]):
+            self.assertAlmostEqual(cs.value(), v, delta=1e-12)
+        # 撤片后不得残留 NaN
+        eng.withdraw_shard(2)
+        self.assertTrue(math.isfinite(eng.stats()["loss"]))
+        self.assertEqual(sorted(eng.shards), [1])
+
+    def test_scale_invariance_x_times_c_R_div_c(self):
+        rows = [[1, 1], [1, -1]]
+
+        def run(R, rs):
+            eng = MoEEngine(self.R if R is None else R, self.W, 1.0)
+            eng.add_shard(1, rs, [1, 1])
+            out = eng.shard_output(1)
+            return ([r["expert"] for r in out["rows"]],
+                    [r["probs"] for r in out["rows"]],
+                    eng.stats()["loss"])
+
+        e_base, p_base, l_base = run(self.R, rows)
+        for c in (0.5, 2.0, 1e3, 1e-3, 1e10, 1e-10, 1e17, 1e-17):
+            R2 = [[v / c for v in row] for row in self.R]
+            rows2 = [[v * c for v in x] for x in rows]
+            e2, p2, l2 = run(R2, rows2)
+            self.assertEqual(e_base, e2, f"c={c}: expert {e_base} -> {e2}")
+            for pa, pb in zip(p_base, p2):
+                drift = max(abs(a - b) for a, b in zip(pa, pb))
+                self.assertLessEqual(drift, EPS_SCALE,
+                                     f"c={c} prob drift={drift}")
+            self.assertLessEqual(abs(l_base - l2), EPS_SCALE,
+                                 f"c={c} loss drift {l_base} vs {l2}")
+
+    def test_asymmetric_w_standard_row_vector_orientation(self):
+        # D=2,E=1：W=[[0,4],[1,0]]，x=[1,1] 的标准 xW=[1,4]
+        # （旧实现按行取分量会错成 [4,1]）；E=1 时 p=1。
+        eng = MoEEngine([[0], [0]], [self.W[1]], 1.0)
+        out = eng.add_shard(1, [[1, 1]], [1])
+        row = out["rows"][0]
+        self.assertEqual(row["expert"], 0)
+        self.assertEqual(row["expert_prob"], 1.0)
+        self.assertEqual(row["output"], [2.0, 5.0])
+
+
+class TestShardOrderScaling(unittest.TestCase):
+    def test_reverse_order_many_shards_stays_fast_and_sorted(self):
+        import time
+        s_count = 4000
+        eng = MoEEngine([[1, 0]], [[[1]], [[1]]], 0.6)
+        t0 = time.perf_counter()
+        for sid in range(s_count - 1, -1, -1):  # 逆序写入
+            eng.add_shard(sid, [[float(sid % 7 - 3)]], [1])
+        add_dt = time.perf_counter() - t0
+        self.assertEqual(eng.state()["shard_ids"], list(range(s_count)))
+        # 片号有序结构必须是对数 treap，而不是线性移位的 list
+        self.assertIsNotNone(eng._shard_tree)
+        self.assertLess(add_dt, 5.0, f"逆序写入 {s_count} 片耗时 {add_dt:.2f}s")
+
+        t0 = time.perf_counter()
+        for sid in range(0, s_count, 7):
+            eng.withdraw_shard(sid)
+        wd_dt = time.perf_counter() - t0
+        self.assertLess(wd_dt, 5.0, f"批量撤片耗时 {wd_dt:.2f}s")
+
+        t0 = time.perf_counter()
+        for _ in range(200):
+            eng.set_alpha(0.3 + (_ % 5) * 0.1)
+        alpha_dt = (time.perf_counter() - t0) / 200
+        self.assertLess(alpha_dt, 0.01, f"调 α 单次 {alpha_dt*1e6:.0f}us")
+
+        out = eng.shard_output(s_count - 1)
+        self.assertEqual(len(out["rows"]), 1)
 
 
 if __name__ == "__main__":

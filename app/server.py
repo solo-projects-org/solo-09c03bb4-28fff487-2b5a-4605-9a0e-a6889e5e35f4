@@ -27,7 +27,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----------------------------- 基础工具 ----------------------------- #
     def _send_json(self, obj, status=200):
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        # allow_nan=False：任何泄漏到响应里的 Inf/NaN 都会立即抛错，
+        # 而不是生成浏览器 JSON.parse 无法解析的 NaN/Infinity 令牌。
+        body = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))

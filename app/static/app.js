@@ -8,14 +8,31 @@ async function api(method, path, body) {
   const opts = { method, headers: { "Content-Type": "application/json" } };
   if (body !== undefined) opts.body = JSON.stringify(body);
   const resp = await fetch(path, opts);
-  const data = await resp.json();
+  const text = await resp.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    rawView.textContent = text;
+    throw new Error(`服务返回了无法解析的响应（HTTP ${resp.status}）：${text.slice(0, 120)}`);
+  }
   rawView.textContent = JSON.stringify(data, null, 2);
-  if (!data.ok) throw new Error(data.error || "请求失败");
+  if (!resp.ok || !data.ok) throw new Error(data.error || `请求失败（HTTP ${resp.status}）`);
   return data;
 }
 
-const fmt = (v, digits = 9) =>
-  v === null || v === undefined ? "—" : Number(v).toFixed(digits).replace(/\.?0+$/, "");
+const fmt = (v, digits = 9) => {
+  if (v === null || v === undefined) return "—";
+  if (typeof v !== "number" || !Number.isFinite(v)) return String(v);
+  const abs = Math.abs(v);
+  // 大尺度（如 3.5e300）用科学计数法，避免 toFixed 写出几百位整数
+  if (abs !== 0 && (abs >= 1e15 || abs < 1e-9)) {
+    return v.toExponential(Math.min(digits, 9))
+      .replace(/(\.\d*?)0+e/, "$1e")
+      .replace(/\.e/, "e");
+  }
+  return Number(v).toFixed(digits).replace(/\.?0+$/, "");
+};
 
 function renderState(state) {
   $("state-bar").textContent = state.configured
@@ -307,22 +324,24 @@ const TESTS = {
 
   async errors() {
     await resetAndConfig({ R: CANON.R, W: CANON.W, alpha: CANON.alpha });
-    const state0 = (await api("GET", "/api/state")).state;
+    // 先写入一片合法片作为“原态”基线；每个坏请求都以其发出前的 state 为快照，
+    // 避免把基线写入本身算成状态变化（旧实现用测试开头的空库快照，导致恒败）。
+    await api("POST", "/api/shards", CANON.shard2);
     const results = [];
 
     async function expectFail(name, fn, pattern) {
+      const before = (await api("GET", "/api/state")).state;
       let msg = "";
       try { await fn(); } catch (e) { msg = e.message; }
-      const state1 = (await api("GET", "/api/state")).state;
+      const after = (await api("GET", "/api/state")).state;
       results.push([
         name,
-        new RegExp(pattern).test(msg) && JSON.stringify(state0) === JSON.stringify(state1),
+        new RegExp(pattern).test(msg) && JSON.stringify(before) === JSON.stringify(after),
         msg || "未报错！",
       ]);
     }
 
     await expectFail("重号片报错保原态", async () => {
-      await api("POST", "/api/shards", CANON.shard2);
       await api("POST", "/api/shards", CANON.shard2);
     }, "重号");
     await expectFail("全 0 掩码（无有效行）报错", () =>
@@ -339,7 +358,62 @@ const TESTS = {
       api("DELETE", "/api/shards/999"), "不存在");
     await expectFail("查询不存在片报错", () =>
       api("GET", "/api/shards/999"), "不存在");
+    await expectFail("超大输出溢出报 400 保原态", () =>
+      // CANON 的 W_0=[[2]]：x=1e308 时 x·W_0=2e308 溢出双精度，写入前试算拒绝
+      api("POST", "/api/shards", {
+        shard_id: 308, rows: [[1e308]], masks: [1],
+      }), "双精度");
     return results;
+  },
+
+  async extreme() {
+    const R = [[1e17, 1e17], [1, 3]];
+    const W = [[[0, 2], [0, 0]], [[0, 4], [1, 0]]];
+    await resetAndConfig({ R, W, alpha: 1 });
+    const d1 = await api("POST", "/api/shards", {
+      shard_id: 1, rows: [[1, 1], [1, -1]], masks: [1, 1],
+    });
+    const r0 = d1.shard.rows[0];
+    const r1 = d1.shard.rows[1];
+    const st1 = (await api("GET", "/api/stats")).stats;
+    const d2 = await api("POST", "/api/shards", {
+      shard_id: 2, rows: [[1e300, 1]], masks: [1],
+    });
+    const y2 = d2.shard.rows[0].output;
+    const snap = (await api("GET", "/api/state")).state;
+    let overflowMsg = "";
+    try {
+      await api("POST", "/api/shards", {
+        shard_id: 3, rows: [[1e308, 1]], masks: [1],
+      });
+    } catch (e) { overflowMsg = e.message; }
+    const after = (await api("GET", "/api/state")).state;
+    await api("DELETE", "/api/shards/2");
+    const stAfter = await api("GET", "/api/stats");
+    return [
+      ["首行 [1,1] 按 xR 实值选 e1（大分量相消微差）", r0.expert === 1,
+        `expert=${r0.expert}`],
+      ["次行 [1,-1] 选 e0", r1.expert === 0, `expert=${r1.expert}`],
+      ["首行输出 [1.880797, 4.523188] (≤1e-5)",
+        Math.abs(r0.output[0] - 1.880797) <= 1e-5 &&
+        Math.abs(r0.output[1] - 4.523188) <= 1e-5,
+        JSON.stringify(r0.output)],
+      ["片1 损 1 弃 0（loss≈1，drops=0）",
+        Math.abs(st1.loss - 1) <= 1e-12 && st1.total_drops === 0,
+        `loss=${st1.loss} drops=${st1.total_drops}`],
+      ["片2 [1e300,1] 出 [1e300, 3.523188e300] (相对≤1e-6)",
+        y2[0] === 1e300 &&
+        Math.abs(y2[1] - 3.523188e300) / 3.523188e300 <= 1e-6,
+        JSON.stringify(y2)],
+      ["片3 [1e308,1] 报 400（双精度溢出）", /双精度/.test(overflowMsg), overflowMsg],
+      ["溢出拒绝后状态保原态（N=3, 片[1,2]）",
+        JSON.stringify(snap) === JSON.stringify(after) &&
+        after.N === 3 && after.shard_ids.join(",") === "1,2",
+        JSON.stringify(after)],
+      ["撤片后损失有限、无 NaN 残留",
+        stAfter.ok && Number.isFinite(stAfter.stats.loss),
+        String(stAfter.stats && stAfter.stats.loss)],
+    ];
   },
 
   async alpha() {
@@ -364,11 +438,11 @@ const TESTS = {
   },
 };
 
-const TEST_ORDER = ["canonical", "order", "padding", "split", "withdraw", "tie", "errors", "alpha"];
+const TEST_ORDER = ["canonical", "order", "padding", "split", "withdraw", "tie", "errors", "alpha", "extreme"];
 const TEST_NAMES = {
   canonical: "题面样例", order: "乱序到达等价", padding: "补齐脏值不占名额",
   split: "保序拆合一致", withdraw: "撤片精确回退", tie: "同分取小号",
-  errors: "报错保原态", alpha: "调 α 重放行",
+  errors: "报错保原态", alpha: "调 α 重放行", extreme: "题面极端多维/大尺度",
 };
 
 async function runTest(name) {
@@ -402,6 +476,9 @@ document.querySelectorAll("button[data-test]").forEach((btn) => {
       }
     } catch (e) {
       view.innerHTML = `<div class="test-item fail"><span class="test-fail">自测中断：${e.message}</span></div>`;
+    } finally {
+      // 自测会在服务端重置 / 写入 / 撤回多片，结束后必须把顶栏同步到最终真实状态
+      refreshState().catch(() => {});
     }
   });
 });
