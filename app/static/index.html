@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>稀疏专家层 · 对齐页</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+<header>
+  <h1>稀疏专家层（MoE）对齐页</h1>
+  <p class="sub">
+    掩码 1 行 x → e = argmax softmax(xR)（同分取小号）；限额 q = ⌈αN/E⌉；
+    按片号 + 片内有效序放行，入选输出 x + p<sub>e</sub>(xW<sub>e</sub>)，超额回退 x。
+  </p>
+  <div id="state-bar" class="state-bar">未配置</div>
+</header>
+
+<main>
+<section class="card">
+  <h2>1. 配置库（无偏置 R 与各 W<sub>e</sub>、α）</h2>
+  <div class="grid2">
+    <label>R（D×E，JSON 二维数组）
+      <textarea id="cfg-R" rows="4">[[500, 499]]</textarea>
+    </label>
+    <label>W（E 个 D×D 矩阵，JSON 三维数组）
+      <textarea id="cfg-W" rows="4">[[[2]], [[-3]]]</textarea>
+    </label>
+  </div>
+  <div class="grid2">
+    <label>α（调正数）
+      <input id="cfg-alpha" type="number" step="any" value="0.6" />
+    </label>
+    <div class="btn-row">
+      <button id="btn-apply-config" class="primary">应用配置</button>
+      <button id="btn-apply-alpha">仅更新 α</button>
+      <button id="btn-reset" class="danger">清空全部片</button>
+    </div>
+  </div>
+  <p class="hint">改配前需撤回全部片；任何校验失败都会报错且保持原态。</p>
+</section>
+
+<section class="card">
+  <h2>2. 写入 / 撤回掩码片（按整数片号）</h2>
+  <div class="grid2">
+    <label>片号（整数）
+      <input id="sh-id" type="number" step="1" value="2" />
+    </label>
+    <label>掩码（0/1，长度 = 行数；0 位即补齐脏值）
+      <input id="sh-masks" value="[1, 1]" />
+    </label>
+  </div>
+  <label>rows（JSON 二维数组，每行长度 D）
+    <textarea id="sh-rows" rows="3">[[2], [-1]]</textarea>
+  </label>
+  <div class="btn-row">
+    <button id="btn-add" class="primary">写入片</button>
+    <button id="btn-withdraw">撤回该片</button>
+    <button id="btn-query">查询该片输出</button>
+  </div>
+</section>
+
+<section class="card">
+  <h2>3. 查询全局损失与丢弃数</h2>
+  <div class="btn-row">
+    <button id="btn-stats" class="primary">查损失 / 丢弃数</button>
+  </div>
+  <div id="stats-view" class="result"></div>
+</section>
+
+<section class="card">
+  <h2>4. 片输出明细</h2>
+  <div id="shard-view" class="result"></div>
+</section>
+
+<section class="card">
+  <h2>5. 极端样例与不变量自测</h2>
+  <p class="hint">
+    每个用例都会把库重置到独立配置后运行；误差阈值：乱序 / 拆合 / 改补齐 ≤ 1e-9，撤片 ≤ 1e-12。
+  </p>
+  <div class="btn-row wrap">
+    <button data-test="canonical">题面样例</button>
+    <button data-test="order">乱序到达等价</button>
+    <button data-test="padding">补齐脏值不占名额</button>
+    <button data-test="split">保序拆合一致</button>
+    <button data-test="withdraw">撤片精确回退</button>
+    <button data-test="tie">同分取小号</button>
+    <button data-test="errors">报错保原态</button>
+    <button data-test="alpha">调 α 重放行</button>
+    <button data-test="all" class="primary">全部自测</button>
+  </div>
+  <div id="test-view" class="result"></div>
+</section>
+
+<section class="card">
+  <h2>原始响应</h2>
+  <pre id="raw-view" class="raw">（等待请求）</pre>
+</section>
+</main>
+
+<footer>算法与页面在同一服务内，Docker Compose 一键启动：<code>docker compose up --build</code></footer>
+<script src="/app.js"></script>
+</body>
+</html>
